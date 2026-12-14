@@ -202,7 +202,14 @@ async function safeParseJsonResponse<T>(
     trimmed.startsWith('<!DOCTYPE') ||
     trimmed.startsWith('<html') ||
     trimmed.startsWith('<HTML');
-  if (!trimmed || isHtml) {
+  if (!trimmed) {
+    return {
+      ok: false,
+      isHtml: true,
+      error: `Empty response from server (HTTP ${response.status}).`,
+    };
+  }
+  if (isHtml) {
     return {
       ok: false,
       isHtml: true,
@@ -333,6 +340,7 @@ export default function App() {
   const freeBootstrapAttemptedRef = useRef<boolean>(false);
   const isLoadingFreeProxiesRef = useRef<boolean>(false);
   const loadSeqRef = useRef<Map<string, number>>(new Map());
+  const lastLoadedAtRef = useRef<Map<string, number>>(new Map());
 
   const tabsRef = useRef<BrowserTab[]>(tabs);
   tabsRef.current = tabs;
@@ -446,12 +454,13 @@ export default function App() {
 
   // Real live egress IP + GeoIP country verification (Strictly USA, Germany & Canada ONLY)
   const verifyProxyOrDirect = useCallback(
-    async (explicitProxy?: ProxyEndpoint | null) => {
+    async (explicitProxy?: ProxyEndpoint | null, attemptDepth = 0): Promise<boolean> => {
       const chosen =
-        explicitProxy !== undefined ? explicitProxy : selectOutboundProxy(false);
+        explicitProxy !== undefined ? explicitProxy : selectOutboundProxy(attemptDepth > 0);
 
       if (!chosen) {
-        const msg = 'No USA (US), Germany (DE), or Canada (CA) VPN/Proxy active. Scan or add a US/DE/CA proxy first.';
+        const msg =
+          'No USA (US), Germany (DE), or Canada (CA) VPN/Proxy active. Scan or add a US/DE/CA proxy first.';
         setNetwork((prev) => ({
           ...prev,
           lastVerifiedAt: formatTimeNow(),
@@ -478,6 +487,7 @@ export default function App() {
 
         const parsedVerify = await safeParseJsonResponse<{
           ok: boolean;
+          code?: string;
           egressIp?: string;
           countryCode?: string;
           countryName?: string;
@@ -490,36 +500,59 @@ export default function App() {
 
         const data = parsedVerify.ok
           ? parsedVerify.data
-          : { ok: false, error: parsedVerify.error };
+          : { ok: false, code: undefined, error: parsedVerify.error };
 
         const nowStr = formatTimeNow();
 
         if (!data.ok || !data.egressIp) {
           const errMsg = data.error || 'Egress verification failed.';
-          const isGeoBlocked = res.status === 403 || errMsg.includes('Only USA (US), Germany (DE), and Canada (CA)');
-          setNetwork((prev) => {
-            const nextProxies = isGeoBlocked
-              ? prev.proxies.filter((p) => p.id !== chosen.id)
-              : prev.proxies.map((p) =>
-                  p.id === chosen.id ? { ...p, health: 'dead' as const } : p
-                );
-            return {
-              ...prev,
-              vpnState: explicitProxy ? prev.vpnState : 'dead_tunnel',
-              lastVerifiedAt: nowStr,
-              lastVerifyError: errMsg,
-              proxies: nextProxies,
-              activeProxyId:
-                isGeoBlocked && prev.activeProxyId === chosen.id
-                  ? nextProxies[0]?.id ?? null
-                  : prev.activeProxyId,
-            };
-          });
-          appendLog(
-            'VPN',
-            `Verification rejected (${chosen.label}): ${errMsg}`,
-            'error'
-          );
+          const isGeoBlocked =
+            data.code === 'GEO_LOCK_REGION_BLOCKED' ||
+            res.status === 403 ||
+            errMsg.includes('Only USA (US), Germany (DE), and Canada (CA)');
+
+          const updatedProxies = isGeoBlocked
+            ? networkRef.current.proxies.filter((p) => p.id !== chosen.id)
+            : networkRef.current.proxies.map((p) =>
+                p.id === chosen.id ? { ...p, health: 'dead' as const } : p
+              );
+          networkRef.current = { ...networkRef.current, proxies: updatedProxies };
+
+          setNetwork((prev) => ({
+            ...prev,
+            vpnState: explicitProxy ? prev.vpnState : 'dead_tunnel',
+            lastVerifiedAt: nowStr,
+            lastVerifyError: errMsg,
+            proxies: updatedProxies,
+            activeProxyId:
+              (isGeoBlocked || !explicitProxy) && prev.activeProxyId === chosen.id
+                ? updatedProxies.find((p) => p.enabled && p.health !== 'dead')?.id ??
+                  updatedProxies[0]?.id ??
+                  null
+                : prev.activeProxyId,
+          }));
+
+          appendLog('VPN', `Verification rejected (${chosen.label}): ${errMsg}`, 'error');
+
+          // Auto-failover to next healthy US/DE/CA proxy when verifying the active tunnel
+          if (explicitProxy === undefined && attemptDepth < 4) {
+            const nextHealthy = updatedProxies.find(
+              (p) =>
+                p.enabled &&
+                p.health !== 'dead' &&
+                ALLOWED_VPN_COUNTRIES.has((p.country || '').toUpperCase()) &&
+                (networkRef.current.regionFilter === 'ALL' ||
+                  (p.country || '').toUpperCase() === networkRef.current.regionFilter)
+            );
+            if (nextHealthy) {
+              appendLog(
+                'VPN',
+                `Auto-failing over verification to ${nextHealthy.label}...`,
+                'warn'
+              );
+              return verifyProxyOrDirect(undefined, attemptDepth + 1);
+            }
+          }
           return false;
         }
 
@@ -533,6 +566,7 @@ export default function App() {
         setNetwork((prev) => ({
           ...prev,
           vpnState: 'verified',
+          activeProxyId: explicitProxy ? prev.activeProxyId : chosen.id,
           tunnelInterface: routeLabel,
           egressIp: data.egressIp ?? prev.egressIp,
           latencyMs: data.latencyMs ?? null,
@@ -557,7 +591,7 @@ export default function App() {
 
         appendLog(
           'VPN',
-          `Live GeoIP verified: ${verifiedCountry} · ${data.egressIp} (${data.latencyMs ?? 0} ms via ${routeLabel})`,
+          `Live GeoIP verified (200 OK): ${verifiedCountry} · ${data.egressIp} (${data.latencyMs ?? 0} ms via ${routeLabel})`,
           'ok'
         );
         return true;
@@ -670,18 +704,38 @@ export default function App() {
         })
       );
 
+      const fallbackProxyList = net.proxies
+        .filter((p) => {
+          if (p.id === outboundProxy.id || !p.enabled || p.health === 'dead') return false;
+          const cc = (p.country || '').toUpperCase();
+          if (!ALLOWED_VPN_COUNTRIES.has(cc)) return false;
+          if (net.regionFilter !== 'ALL' && cc !== net.regionFilter) return false;
+          return true;
+        })
+        .sort((a, b) => (a.lastLatencyMs ?? 9999) - (b.lastLatencyMs ?? 9999))
+        .slice(0, 2);
+
+      const abortController = new AbortController();
+      const clientTimeoutId = window.setTimeout(() => abortController.abort(), 14500);
+
       try {
         const response = await fetch('/api/browser/load', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
+          signal: abortController.signal,
           body: JSON.stringify({
             url: normalized,
             browserProfile: settingsRef.current.browserProfile,
             token,
             proxyCountry: outboundProxy.country,
             proxy: toRequestProxyPayload(outboundProxy),
+            fallbackProxies: fallbackProxyList.map((fb) => ({
+              ...toRequestProxyPayload(fb),
+              country: fb.country,
+            })),
           }),
         });
+        window.clearTimeout(clientTimeoutId);
 
         // Ignore stale responses if a newer load started for this tab
         if (loadSeqRef.current.get(tabId) !== seq) {
@@ -690,6 +744,7 @@ export default function App() {
 
         const parsedLoad = await safeParseJsonResponse<{
           ok: boolean;
+          code?: string;
           canonicalUrl?: string;
           status?: number;
           title?: string;
@@ -698,6 +753,9 @@ export default function App() {
           frameBlocked?: boolean;
           redirectHops?: number;
           routedVia?: string;
+          usedProxyEndpoint?: string;
+          failedProxyEndpoints?: string[];
+          loadDurationMs?: number;
           error?: string;
         }>(response);
 
@@ -705,7 +763,7 @@ export default function App() {
           const depth = options?.failoverDepth ?? 0;
           // Retry once cleanly if the server was mid-restart or returned a transient HTML gateway page
           if (parsedLoad.isHtml && depth < 1) {
-            await waitMs(700);
+            await waitMs(600);
             if (loadSeqRef.current.get(tabId) !== seq) return false;
             return loadTabUrl(tabId, normalized, {
               ...options,
@@ -716,46 +774,105 @@ export default function App() {
 
         const data = parsedLoad.ok
           ? parsedLoad.data
-          : { ok: false, error: parsedLoad.error };
+          : {
+              ok: false,
+              code: undefined,
+              error: parsedLoad.error,
+              failedProxyEndpoints: undefined,
+              usedProxyEndpoint: undefined,
+              loadDurationMs: undefined,
+            };
+
+        // Mark any proxies that timed out or errored during the backend hedged race as dead
+        const failedSet = new Set<string>(
+          Array.isArray(data.failedProxyEndpoints) ? data.failedProxyEndpoints : []
+        );
+        if (failedSet.size > 0 || data.usedProxyEndpoint) {
+          const syncedProxies = networkRef.current.proxies.map((p) => {
+            const ep = `${p.protocol}://${p.host}:${p.port}`;
+            if (data.usedProxyEndpoint && ep === data.usedProxyEndpoint) {
+              return {
+                ...p,
+                health: 'healthy' as const,
+                lastLatencyMs:
+                  typeof data.loadDurationMs === 'number' ? data.loadDurationMs : p.lastLatencyMs,
+              };
+            }
+            if (failedSet.has(ep)) {
+              return { ...p, health: 'dead' as const };
+            }
+            return p;
+          });
+          networkRef.current = { ...networkRef.current, proxies: syncedProxies };
+          const winningProxyObj = data.usedProxyEndpoint
+            ? syncedProxies.find(
+                (p) => `${p.protocol}://${p.host}:${p.port}` === data.usedProxyEndpoint
+              )
+            : undefined;
+          setNetwork((prev) => ({
+            ...prev,
+            proxies: syncedProxies,
+            activeProxyId: winningProxyObj ? winningProxyObj.id : prev.activeProxyId,
+            tunnelInterface: data.usedProxyEndpoint || prev.tunnelInterface,
+            latencyMs:
+              typeof data.loadDurationMs === 'number' ? data.loadDurationMs : prev.latencyMs,
+          }));
+        }
 
         if (!data.ok || !data.html) {
           const errMsg = data.error || `HTTP ${response.status} failed to load URL.`;
           const lowerErr = errMsg.toLowerCase();
+          const isGeoBlocked = data.code === 'GEO_LOCK_REGION_BLOCKED';
           const isProxyTransportErr =
             Boolean(outboundProxy) &&
-            (lowerErr.includes('err_internet_disconnected') ||
+            (data.code === 'PROXY_TRANSPORT_ERROR' ||
+              isGeoBlocked ||
+              lowerErr.includes('err_internet_disconnected') ||
               lowerErr.includes('timed out') ||
               lowerErr.includes('socket closed') ||
               lowerErr.includes('econnreset') ||
               lowerErr.includes('networkunreachable') ||
               lowerErr.includes('socks5') ||
               lowerErr.includes('proxy') ||
+              lowerErr.includes('certificate') ||
+              lowerErr.includes('self-signed') ||
+              lowerErr.includes('tls') ||
+              lowerErr.includes('ssl') ||
               response.status === 502);
 
           if (outboundProxy && isProxyTransportErr) {
-            const updatedProxies = networkRef.current.proxies.map((p) =>
-              p.id === outboundProxy.id ? { ...p, health: 'dead' as const } : p
-            );
+            const updatedProxies = isGeoBlocked
+              ? networkRef.current.proxies.filter((p) => p.id !== outboundProxy.id)
+              : networkRef.current.proxies.map((p) =>
+                  p.id === outboundProxy.id ? { ...p, health: 'dead' as const } : p
+                );
             networkRef.current = { ...networkRef.current, proxies: updatedProxies };
             setNetwork((prev) => ({
               ...prev,
-              proxies: prev.proxies.map((p) =>
-                p.id === outboundProxy.id ? { ...p, health: 'dead' } : p
-              ),
+              proxies: isGeoBlocked
+                ? prev.proxies.filter((p) => p.id !== outboundProxy.id)
+                : prev.proxies.map((p) =>
+                    p.id === outboundProxy.id ? { ...p, health: 'dead' } : p
+                  ),
+              activeProxyId:
+                isGeoBlocked && prev.activeProxyId === outboundProxy.id
+                  ? updatedProxies[0]?.id ?? null
+                  : prev.activeProxyId,
             }));
 
             const depth = options?.failoverDepth ?? 0;
             const remainingHealthy = updatedProxies.filter(
-              (p) => p.enabled && p.health !== 'dead'
+              (p) =>
+                p.enabled &&
+                p.health !== 'dead' &&
+                ALLOWED_VPN_COUNTRIES.has((p.country || '').toUpperCase()) &&
+                (networkRef.current.regionFilter === 'ALL' ||
+                  (p.country || '').toUpperCase() === networkRef.current.regionFilter)
             );
-            if (
-              networkRef.current.routingMode === 'rotate_pool' &&
-              depth < 2 &&
-              remainingHealthy.length > 0
-            ) {
+            if (depth < 4 && remainingHealthy.length > 0) {
               appendLog(
                 'VPN',
-                `Proxy ${outboundProxy.label} failed (${errMsg}). Auto-failing over to next proxy...`,
+                `Proxy ${outboundProxy.label} failed (${errMsg}). Auto-failing over to next US/DE/CA proxy...`,
                 'warn'
               );
               return loadTabUrl(tabId, normalized, {
@@ -785,13 +902,23 @@ export default function App() {
         }
 
         const nowStr = formatTimeNow();
+        lastLoadedAtRef.current.set(tabId, Date.now());
         const canonical = data.canonicalUrl || normalized;
+        const winningProxyMatch = data.usedProxyEndpoint
+          ? networkRef.current.proxies.find(
+              (p) => `${p.protocol}://${p.host}:${p.port}` === data.usedProxyEndpoint
+            )
+          : outboundProxy;
         const routeText =
-          outboundProxy
-            ? `${outboundProxy.label} (${outboundProxy.protocol})`
-            : data.routedVia || 'direct';
+          winningProxyMatch
+            ? `${winningProxyMatch.label} (${winningProxyMatch.protocol})`
+            : data.routedVia || 'US/DE/CA Proxy';
         const isEmptyBody = Boolean(data.emptyBody);
         const isFrameBlocked = Boolean(data.frameBlocked);
+        const speedSuffix =
+          typeof data.loadDurationMs === 'number'
+            ? ` · ${(data.loadDurationMs / 1000).toFixed(1)}s`
+            : '';
 
         setTabs((prev) =>
           prev.map((t) =>
@@ -821,18 +948,24 @@ export default function App() {
         appendLog(
           'Tab',
           isEmptyBody
-            ? `Resolved ${canonical} (HTTP ${data.status ?? 200}, empty body via ${routeText}) — connect Residential VPN/Proxy for full page render.`
+            ? `Resolved ${canonical} (HTTP ${data.status ?? 200}, empty body via ${routeText}${speedSuffix}) — connect Residential VPN/Proxy for full page render.`
             : `${options?.isRefresh ? 'Accurate URL refresh' : 'Loaded'} ${canonical} (HTTP ${
                 data.status ?? 200
-              } · ${isFrameBlocked ? 'Smart Proxy Shield · ' : ''}${routeText})`,
+              }${speedSuffix} · ${isFrameBlocked ? 'Smart Proxy Shield · ' : ''}${routeText})`,
           isEmptyBody ? 'warn' : 'ok'
         );
         return true;
       } catch (err) {
+        window.clearTimeout(clientTimeoutId);
         if (loadSeqRef.current.get(tabId) !== seq) {
           return false;
         }
-        const errMsg = err instanceof Error ? err.message : 'Network error loading URL.';
+        const errMsg =
+          err instanceof Error && err.name === 'AbortError'
+            ? 'Page load timed out (14.5s). Rotating to a faster US/DE/CA proxy.'
+            : err instanceof Error
+              ? err.message
+              : 'Network error loading URL.';
         setTabs((prev) =>
           prev.map((t) =>
             t.id === tabId
@@ -1132,7 +1265,9 @@ export default function App() {
       }
     } else {
       dispatchActiveActions(targetTab);
-      if ((cycleCount + 1) % 4 === 0) {
+      const lastLoadedMs = lastLoadedAtRef.current.get(targetTab.id) ?? 0;
+      const elapsedSinceLoad = Date.now() - lastLoadedMs;
+      if ((cycleCount + 1) % 4 === 0 && elapsedSinceLoad >= 15000) {
         void loadTabUrl(targetTab.id, targetTab.entryUrl || targetTab.url, { isRefresh: true });
       }
     }

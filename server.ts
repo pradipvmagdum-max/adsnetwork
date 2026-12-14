@@ -456,7 +456,8 @@ function performNodeRequest(
 async function fetchWithSafeRedirects(
   initialUrl: string,
   profileKey: string,
-  proxy: ProxyRequestConfig | null
+  proxy: ProxyRequestConfig | null,
+  timeoutMs = 7000
 ): Promise<{
   finalUrl: string;
   status: number;
@@ -503,7 +504,7 @@ async function fetchWithSafeRedirects(
       reqHeaders.Cookie = cookieHeader;
     }
 
-    const resp = await performNodeRequest(validated, reqHeaders, proxy);
+    const resp = await performNodeRequest(validated, reqHeaders, proxy, timeoutMs);
 
     // Store Set-Cookie values per host for redirect chain continuity
     const setCookies = resp.headers['set-cookie'];
@@ -1011,8 +1012,9 @@ async function startServer() {
     try {
       const proxy = await parseAndValidateProxy(req.body?.proxy);
       if (!proxy) {
-        res.status(403).json({
+        res.status(422).json({
           ok: false,
+          code: 'GEO_LOCK_PROXY_REQUIRED',
           error:
             'Direct server egress is disabled. Connect a USA (US), Germany (DE), or Canada (CA) VPN/Proxy.',
           latencyMs: Date.now() - start,
@@ -1020,23 +1022,36 @@ async function startServer() {
         return;
       }
 
-      const profileKey = 'Desktop Linux Chrome';
+      const probeHeaders = {
+        'User-Agent': BROWSER_PROFILES['Desktop Linux Chrome'].ua,
+        Accept: 'application/json, text/plain, */*',
+      };
       let egressIp = '';
       try {
-        const ipify = await fetchWithSafeRedirects(
-          'https://api.ipify.org?format=json',
-          profileKey,
-          proxy
+        const ipify = await performNodeRequest(
+          new URL('https://api.ipify.org?format=json'),
+          probeHeaders,
+          proxy,
+          5500
         );
-        const parsed = JSON.parse(ipify.bodyText) as { ip?: string };
-        egressIp = typeof parsed.ip === 'string' ? parsed.ip.trim() : '';
+        if (ipify.status >= 200 && ipify.status < 300) {
+          const parsed = JSON.parse(ipify.body.toString('utf8')) as { ip?: string };
+          egressIp = typeof parsed.ip === 'string' ? parsed.ip.trim() : '';
+        }
       } catch {
-        const fallback = await fetchWithSafeRedirects(
-          'https://checkip.amazonaws.com',
-          profileKey,
-          proxy
+        // Fall through to secondary IP probe
+      }
+
+      if (!egressIp || net.isIP(egressIp) === 0) {
+        const fallback = await performNodeRequest(
+          new URL('https://checkip.amazonaws.com'),
+          probeHeaders,
+          proxy,
+          4500
         );
-        egressIp = fallback.bodyText.trim().split(/\s+/)[0] || '';
+        if (fallback.status >= 200 && fallback.status < 300) {
+          egressIp = fallback.body.toString('utf8').trim().split(/\s+/)[0] || '';
+        }
       }
 
       if (!egressIp || net.isIP(egressIp) === 0) {
@@ -1046,8 +1061,9 @@ async function startServer() {
       const geo = await lookupIpGeo(egressIp);
       if (!geo || !isAllowedGeoCountry(geo.countryCode)) {
         const detected = geo ? `${geo.countryName} (${geo.countryCode})` : 'Unknown region';
-        res.status(403).json({
+        res.status(422).json({
           ok: false,
+          code: 'GEO_LOCK_REGION_BLOCKED',
           egressIp,
           countryCode: geo?.countryCode ?? 'XX',
           error: `Blocked: Proxy egress location is ${detected}. Only USA (US), Germany (DE), and Canada (CA) are allowed.`,
@@ -1069,8 +1085,9 @@ async function startServer() {
       });
     } catch (err) {
       const message = err instanceof Error ? err.message : 'Live VPN/Proxy verification failed.';
-      res.status(502).json({
+      res.status(422).json({
         ok: false,
+        code: 'PROXY_TRANSPORT_ERROR',
         error: message,
         latencyMs: Date.now() - start,
       });
@@ -1310,7 +1327,7 @@ async function startServer() {
           Accept: 'application/json',
         },
         validatedProxy,
-        3600
+        4200
       );
       if (resp.status < 200 || resp.status >= 300) return null;
 
@@ -1345,7 +1362,7 @@ async function startServer() {
 
     const seenVerifiedEndpoints = new Set<string>();
     const seenVerifiedIps = new Set<string>();
-    const BATCH_SIZE = 16;
+    const BATCH_SIZE = 20;
     let testedCount = 0;
 
     for (let i = 0; i < probePool.length && verified.length < maxWanted; i += BATCH_SIZE) {
@@ -1368,9 +1385,11 @@ async function startServer() {
       }
     }
 
+    // Prioritize fastest responsive US/DE/CA nodes first (small 400ms preference for residential ISPs)
     verified.sort((a, b) => {
-      if (a.kind !== b.kind) return a.kind === 'residential' ? -1 : 1;
-      return a.lastLatencyMs - b.lastLatencyMs;
+      const scoreA = a.lastLatencyMs - (a.kind === 'residential' ? 400 : 0);
+      const scoreB = b.lastLatencyMs - (b.kind === 'residential' ? 400 : 0);
+      return scoreA - scoreB;
     });
 
     res.json({
@@ -1397,8 +1416,9 @@ async function startServer() {
     const sessionProxy = token ? getSessionProxy(token) : null;
     if (!sessionProxy) {
       res.setHeader('Access-Control-Allow-Origin', '*');
-      res.status(403).json({
+      res.status(422).json({
         ok: false,
+        code: 'GEO_LOCK_PROXY_REQUIRED',
         error: 'USA, Germany, or Canada VPN proxy session required for relayed requests.',
       });
       return;
@@ -1409,11 +1429,18 @@ async function startServer() {
       res.setHeader('Access-Control-Allow-Origin', '*');
       res.setHeader('Content-Type', result.contentType || 'application/octet-stream');
       res.setHeader('Cache-Control', 'public, max-age=120');
-      res.status(result.status).send(result.bodyText);
+      const safeStatus =
+        result.status === 403 ||
+        result.status === 502 ||
+        result.status === 503 ||
+        result.status === 504
+          ? 422
+          : result.status;
+      res.status(safeStatus).send(result.bodyText);
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Relay fetch failed.';
       res.setHeader('Access-Control-Allow-Origin', '*');
-      res.status(502).json({ ok: false, error: msg });
+      res.status(422).json({ ok: false, code: 'PROXY_TRANSPORT_ERROR', error: msg });
     }
   });
 
@@ -1438,10 +1465,12 @@ async function startServer() {
     const hostHeader = req.get('host') || `localhost:${PORT}`;
     const relayOrigin = `${fwdProto}://${hostHeader}`;
 
+    const loadStart = Date.now();
+
     try {
-      const proxy = await parseAndValidateProxy(req.body?.proxy);
-      if (!proxy) {
-        res.status(403).json({
+      const primaryProxy = await parseAndValidateProxy(req.body?.proxy);
+      if (!primaryProxy) {
+        res.status(422).json({
           ok: false,
           code: 'GEO_LOCK_PROXY_REQUIRED',
           error:
@@ -1451,7 +1480,7 @@ async function startServer() {
       }
 
       if (claimedCountry && !isAllowedGeoCountry(claimedCountry)) {
-        res.status(403).json({
+        res.status(422).json({
           ok: false,
           code: 'GEO_LOCK_REGION_BLOCKED',
           error: `Blocked proxy region (${claimedCountry}). Only USA (US), Germany (DE), and Canada (CA) are allowed.`,
@@ -1459,22 +1488,171 @@ async function startServer() {
         return;
       }
 
-      // If proxy host is a raw public IP, verify it isn't a confirmed non-US/DE/CA IP
-      if (net.isIP(proxy.host) !== 0) {
-        const hostGeo = await lookupIpGeo(proxy.host);
-        if (hostGeo && !isAllowedGeoCountry(hostGeo.countryCode)) {
-          res.status(403).json({
+      const validateAllowedGeoProxy = async (
+        candidate: ProxyRequestConfig,
+        countryHint: string
+      ): Promise<{ ok: true; proxy: ProxyRequestConfig } | { ok: false; error: string }> => {
+        if (countryHint && !isAllowedGeoCountry(countryHint)) {
+          return {
             ok: false,
-            code: 'GEO_LOCK_REGION_BLOCKED',
-            error: `Blocked: Proxy IP ${proxy.host} is located in ${hostGeo.countryName} (${hostGeo.countryCode}). Only USA (US), Germany (DE), and Canada (CA) are allowed.`,
-          });
-          return;
+            error: `Blocked proxy region (${countryHint}). Only USA (US), Germany (DE), and Canada (CA) are allowed.`,
+          };
         }
+        if (net.isIP(candidate.host) !== 0) {
+          const hostGeo = await lookupIpGeo(candidate.host);
+          if (hostGeo && !isAllowedGeoCountry(hostGeo.countryCode)) {
+            return {
+              ok: false,
+              error: `Blocked: Proxy IP ${candidate.host} is located in ${hostGeo.countryName} (${hostGeo.countryCode}). Only USA (US), Germany (DE), and Canada (CA) are allowed.`,
+            };
+          }
+        }
+        return { ok: true, proxy: candidate };
+      };
+
+      const primaryCheck = await validateAllowedGeoProxy(primaryProxy, claimedCountry);
+      if (!primaryCheck.ok) {
+        res.status(422).json({
+          ok: false,
+          code: 'GEO_LOCK_REGION_BLOCKED',
+          error: primaryCheck.error,
+        });
+        return;
       }
 
-      rememberSessionProxy(token, proxy);
+      // Build ordered candidate list: primary + up to 2 fallback US/DE/CA proxies for fast hedged racing
+      const candidates: ProxyRequestConfig[] = [primaryProxy];
+      const seenEndpoints = new Set<string>([
+        `${primaryProxy.protocol}://${primaryProxy.host}:${primaryProxy.port}`,
+      ]);
+      const rawFallbacks: unknown[] = Array.isArray(req.body?.fallbackProxies)
+        ? req.body.fallbackProxies.slice(0, 3)
+        : [];
+      for (const rawFb of rawFallbacks) {
+        if (candidates.length >= 3) break;
+        const parsedFb = await parseAndValidateProxy(rawFb);
+        if (!parsedFb) continue;
+        const epKey = `${parsedFb.protocol}://${parsedFb.host}:${parsedFb.port}`;
+        if (seenEndpoints.has(epKey)) continue;
+        const fbCountry =
+          typeof (rawFb as { country?: unknown })?.country === 'string'
+            ? String((rawFb as { country?: string }).country).trim().toUpperCase()
+            : '';
+        const fbCheck = await validateAllowedGeoProxy(parsedFb, fbCountry);
+        if (!fbCheck.ok) continue;
+        seenEndpoints.add(epKey);
+        candidates.push(parsedFb);
+      }
 
-      const result = await fetchWithSafeRedirects(rawUrl, profileKey, proxy);
+      const failedProxyEndpoints: string[] = [];
+      let lastErrorMessage = 'Failed to load URL through US/DE/CA VPN proxy.';
+
+      type LoadAttemptResult = {
+        proxy: ProxyRequestConfig;
+        endpoint: string;
+        result: Awaited<ReturnType<typeof fetchWithSafeRedirects>>;
+        emptyBody: boolean;
+      };
+
+      const computeEmptyBody = (bodyText: string, contentType: string): boolean => {
+        const isHtml =
+          contentType.includes('text/html') || contentType.includes('application/xhtml+xml');
+        if (!isHtml) return false;
+        const stripped = bodyText
+          .replace(/<script[\s\S]*?<\/script>/gi, '')
+          .replace(/<style[\s\S]*?<\/style>/gi, '')
+          .replace(/<[^>]+>/g, '')
+          .trim();
+        return bodyText.trim().length < 60 && stripped.length === 0;
+      };
+
+      // Hedged parallel race: launch primary immediately, hedge fallback #1 at 1200ms, #2 at 2200ms
+      // (or immediately if earlier candidate fails). First non-empty page wins!
+      const winner = await new Promise<LoadAttemptResult | null>((resolveWinner) => {
+        let settled = false;
+        let completed = 0;
+        let bestEmptyFallback: LoadAttemptResult | null = null;
+        const launched = new Array<boolean>(candidates.length).fill(false);
+        const timers: ReturnType<typeof setTimeout>[] = [];
+
+        const finish = (win: LoadAttemptResult | null) => {
+          if (settled) return;
+          settled = true;
+          for (const t of timers) clearTimeout(t);
+          resolveWinner(win);
+        };
+
+        const launchCandidate = (idx: number) => {
+          if (settled || idx >= candidates.length || launched[idx]) return;
+          launched[idx] = true;
+          const candidate = candidates[idx];
+          const endpoint = `${candidate.protocol}://${candidate.host}:${candidate.port}`;
+
+          fetchWithSafeRedirects(rawUrl, profileKey, candidate, 7500)
+            .then((result) => {
+              if (settled) return;
+              const isEmpty = computeEmptyBody(result.bodyText, result.contentType);
+              const attempt: LoadAttemptResult = {
+                proxy: candidate,
+                endpoint,
+                result,
+                emptyBody: isEmpty,
+              };
+              if (!isEmpty) {
+                finish(attempt);
+                return;
+              }
+              if (!bestEmptyFallback) {
+                bestEmptyFallback = attempt;
+              }
+              // Immediately launch next candidate to look for a non-empty page
+              if (idx + 1 < candidates.length) {
+                launchCandidate(idx + 1);
+              }
+              completed += 1;
+              if (completed >= candidates.length) {
+                finish(bestEmptyFallback);
+              }
+            })
+            .catch((err) => {
+              if (settled) return;
+              failedProxyEndpoints.push(endpoint);
+              lastErrorMessage =
+                err instanceof Error ? err.message : 'Failed to load URL through proxy.';
+              // Immediately start the next backup proxy without waiting for stagger timer
+              if (idx + 1 < candidates.length) {
+                launchCandidate(idx + 1);
+              }
+              completed += 1;
+              if (completed >= candidates.length) {
+                finish(bestEmptyFallback);
+              }
+            });
+        };
+
+        launchCandidate(0);
+        if (candidates.length > 1) {
+          timers.push(setTimeout(() => launchCandidate(1), 1200));
+        }
+        if (candidates.length > 2) {
+          timers.push(setTimeout(() => launchCandidate(2), 2200));
+        }
+      });
+
+      if (!winner) {
+        res.status(422).json({
+          ok: false,
+          code: 'PROXY_TRANSPORT_ERROR',
+          error: lastErrorMessage,
+          failedProxyEndpoints,
+          loadDurationMs: Date.now() - loadStart,
+        });
+        return;
+      }
+
+      const { proxy: winningProxy, endpoint: winningEndpoint, result, emptyBody } = winner;
+      rememberSessionProxy(token, winningProxy);
+
       const isHtml =
         result.contentType.includes('text/html') ||
         result.contentType.includes('application/xhtml+xml');
@@ -1503,7 +1681,10 @@ async function startServer() {
           emptyBody: false,
           frameBlocked: result.frameBlocked,
           redirectHops: result.redirectHops,
-          routedVia: `${proxy.protocol}://${proxy.host}:${proxy.port}`,
+          routedVia: winningEndpoint,
+          usedProxyEndpoint: winningEndpoint,
+          failedProxyEndpoints,
+          loadDurationMs: Date.now() - loadStart,
         });
         return;
       }
@@ -1514,12 +1695,6 @@ async function startServer() {
         token,
         relayOrigin
       );
-      const strippedText = result.bodyText
-        .replace(/<script[\s\S]*?<\/script>/gi, '')
-        .replace(/<style[\s\S]*?<\/style>/gi, '')
-        .replace(/<[^>]+>/g, '')
-        .trim();
-      const emptyBody = result.bodyText.trim().length < 60 && strippedText.length === 0;
 
       res.json({
         ok: true,
@@ -1530,11 +1705,19 @@ async function startServer() {
         emptyBody,
         frameBlocked: result.frameBlocked,
         redirectHops: result.redirectHops,
-        routedVia: `${proxy.protocol}://${proxy.host}:${proxy.port}`,
+        routedVia: winningEndpoint,
+        usedProxyEndpoint: winningEndpoint,
+        failedProxyEndpoints,
+        loadDurationMs: Date.now() - loadStart,
       });
     } catch (err) {
       const message = err instanceof Error ? err.message : 'Failed to load URL.';
-      res.status(502).json({ ok: false, error: message });
+      res.status(422).json({
+        ok: false,
+        code: 'PROXY_TRANSPORT_ERROR',
+        error: message,
+        loadDurationMs: Date.now() - loadStart,
+      });
     }
   });
 
