@@ -1,0 +1,47 @@
+<!doctype html>
+<html lang="en" class="scroll-smooth">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>AutoPilot v3.1.0 — Release Notes, 6 Modes &amp; Network Stability</title>
+    <meta
+      name="description"
+      content="Official release hub for AutoPilot v3.1.0 (04/12/2026 12:05 PM) featuring Smart Auto-Click across all 6 modes, non-root Shizuku support, live VPN verification, and LDPlayer, emulator NAT, IPv6 TUN, and Firebase stability fixes."
+    />
+    <meta property="og:title" content="AutoPilot v3.1.0 — Release Notes, 6 Modes & Network Stability" />
+    <meta
+      property="og:description"
+      content="Smart Auto-Click across all 6 modes, accurate URL refresh, non-root Shizuku support, live VPN verification, and emulator stability updates."
+    />
+    <meta property="og:type" content="website" />
+    <meta name="twitter:card" content="summary_large_image" />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:opsz,wght@12..96,500;12..96,600;12..96,700&family=JetBrains+Mono:wght@400;500;600&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap"
+      rel="stylesheet"
+    />
+    <script>
+      window.addEventListener(
+        'error',
+        function (event) {
+          var src = (event && event.filename) || '';
+          var stack = (event && event.error && event.error.stack) || '';
+          if (
+            src.indexOf('chrome-extension://') === 0 ||
+            src.indexOf('moz-extension://') === 0 ||
+            stack.indexOf('chrome-extension://') !== -1
+          ) {
+            event.preventDefault();
+            event.stopImmediatePropagation();
+          }
+        },
+        true
+      );
+    </script>
+  </head>
+  <body class="bg-[#F7F8FA] text-[#0F172A] antialiased selection:bg-[#1D4ED8]/15 selection:text-[#1D4ED8]">
+    <div id="root"></div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>

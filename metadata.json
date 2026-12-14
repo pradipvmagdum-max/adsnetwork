@@ -1,0 +1,6 @@
+{
+  "name": "AutoPilot v3.1.0",
+  "description": "Official release hub for AutoPilot v3.1.0 (04/12/2026 12:05 PM) featuring Smart Auto-Click across all 6 modes, non-root Shizuku support, live VPN verification, and LDPlayer, emulator NAT, IPv6 TUN, and Firebase stability fixes.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
